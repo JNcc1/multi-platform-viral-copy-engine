@@ -20,5 +20,5 @@ jobs:
           set +e
           pytest -v > pytest-output.txt 2>&1
           code=$?
-          cat pytest-output.txt >> "$GITHUB_STEP_SUMMARY"
+          echo "::error::$(head -n 120 pytest-output.txt | tr '\n' ' ')"
           exit $code
