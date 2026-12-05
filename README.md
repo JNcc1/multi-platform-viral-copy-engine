@@ -153,6 +153,12 @@ pyinstaller --onefile --add-data "frontend;frontend" --name AICopyStudio app.py
 |---|---|---|
 | GET | `/` | 前端首页 |
 | POST | `/api/generate` | 生成文案（非流式） |
+| POST | `/api/generate/stream` | 生成文案（SSE 流式） |
+| POST | `/api/generate/refine` | 基于上一轮结果继续修改 |
+| POST | `/api/rag/upload` | 上传文本并向量化到内存知识库 |
+| GET | `/api/rag/status` | 查看知识库片段数 |
+| POST | `/api/rag/clear` | 清空知识库 |
+| GET | `/api/history` | 查询最近生成历史 |
 
 **请求体示例**：
 ```json
@@ -165,6 +171,22 @@ pyinstaller --onefile --add-data "frontend;frontend" --name AICopyStudio app.py
   "search_key": "tvly-xxx"
 }
 ```
+
+---
+
+## ✅ 测试与工程规范
+
+```bash
+# 安装开发依赖
+pip install -r requirements-dev.txt
+
+# 运行测试
+pytest
+```
+
+测试覆盖 JSON 解析、文本切块、余弦相似度、请求校验，以及 `/api/generate`、`/api/generate/stream`、`/api/generate/refine`、`/api/rag/*`、`/api/history` 等接口。
+
+推送到 `main` 或提交 PR 时，GitHub Actions 会自动运行同一套测试（见 `.github/workflows/test.yml`）。
 
 ---
 
