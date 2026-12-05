@@ -2,6 +2,14 @@
 
 本文件记录项目的版本变更，便于在 GitHub 上直接查看迭代过程。
 
+## v0.2.1 - 2026-12-05
+
+对应提交：CI 修复
+
+### 修复
+- `pytest.ini`：增加 `pythonpath = .`，解决 CI 中 `ModuleNotFoundError: No module named 'app'`
+- `.github/workflows/test.yml`：改用 `python -m pytest -v` 运行测试，保持与本地一致
+
 ## v0.2.0 - 2026-12-05
 
 对应提交：`428b899`（测试与工程规范）

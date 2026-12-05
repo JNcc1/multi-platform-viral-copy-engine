@@ -16,9 +16,4 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements-dev.txt
       - name: Run tests
-        run: |
-          set +e
-          pytest -v > pytest-output.txt 2>&1
-          code=$?
-          echo "::error::$(head -n 120 pytest-output.txt | tr '\n' ' ')"
-          exit $code
+        run: python -m pytest -v
