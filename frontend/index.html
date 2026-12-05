@@ -1,0 +1,122 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>AI 爆款文案工坊 · 多平台分发</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <!-- 背景轮播层 -->
+  <div class="bg-carousel" id="bgCarousel" aria-hidden="true"></div>
+  <!-- 粒子层（樱花 + 星光） -->
+  <canvas id="particles" aria-hidden="true"></canvas>
+  <!-- 半透明遮罩，保证内容可读 -->
+  <div class="overlay" aria-hidden="true"></div>
+
+  <main class="app">
+    <header class="hero">
+      <div class="logo-mark">✦</div>
+      <h1 class="title">AI 爆款文案工坊</h1>
+      <p class="subtitle">一次生成 · 多平台分发 · 去AI味 · 像真人随手发</p>
+    </header>
+
+    <!-- API Key -->
+    <section class="card">
+      <div class="card-head">
+        <h2 class="card-title">接入密钥</h2>
+      </div>
+      <label class="field-label">
+        GLM API Key（智谱）
+        <span class="qmark" tabindex="0">?
+          <span class="tooltip">前往 bigmodel.cn 注册并登录 → 进入控制台 → 左侧「API Keys」→ 查看并复制 API Key（格式为点号分隔的 id.secret），粘贴到这里即可。glm-4-flash 模型免费。</span>
+        </span>
+      </label>
+      <input type="password" id="apiKey" placeholder="xxxxx.yyyyyy（id.secret 格式）" autocomplete="off" spellcheck="false">
+
+      <label class="field-label">
+        Tavily 搜索 Key（可选，用于联网搜索）
+        <span class="qmark" tabindex="0">?
+          <span class="tooltip">前往 tavily.com 注册并登录 → 进入 Dashboard → 复制 tvly- 开头的 API Key。免费额度每月约 1000 次搜索，用于「资讯」和「论文」意图的联网检索；不填则需手动粘贴内容。</span>
+        </span>
+      </label>
+      <input type="password" id="searchKey" placeholder="tvly-...（可选）" autocomplete="off" spellcheck="false">
+    </section>
+
+    <!-- 意图路由 -->
+    <section class="card">
+      <h2 class="card-title">请选择目标</h2>
+      <div class="intent-grid" id="intentGrid">
+        <div class="intent" data-intent="1">
+          <span class="intent-num">01</span>
+          <span class="intent-name">AI 资讯 / 新闻</span>
+          <span class="intent-desc">生成适配平台的推文</span>
+        </div>
+        <div class="intent" data-intent="2">
+          <span class="intent-num">02</span>
+          <span class="intent-name">AI 工具分享</span>
+          <span class="intent-desc">清洗重写已有测评</span>
+        </div>
+        <div class="intent" data-intent="3">
+          <span class="intent-num">03</span>
+          <span class="intent-name">AI 论文解读</span>
+          <span class="intent-desc">正向见解 + 引导讨论</span>
+        </div>
+        <div class="intent" data-intent="4">
+          <span class="intent-num">04</span>
+          <span class="intent-name">App 运营推广</span>
+          <span class="intent-desc">竞品对比 / 种草</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- 知识库（RAG） -->
+    <section class="card" id="ragCard">
+      <h2 class="card-title">知识库（RAG，可选）</h2>
+      <p class="rag-hint">粘贴资料后上传，生成时自动检索相关内容作为参考（需智谱 embedding）。</p>
+      <textarea id="ragText" placeholder="粘贴你的资料 / 文档，例如产品介绍、行业报告、知识笔记…"></textarea>
+      <div class="rag-actions">
+        <button id="ragUploadBtn">上传到知识库</button>
+        <button id="ragClearBtn">清空</button>
+      </div>
+      <div id="ragStatus" class="rag-status"></div>
+    </section>
+
+    <!-- 动态素材表单 -->
+    <section class="card" id="formCard" hidden>
+      <h2 class="card-title">填写素材</h2>
+      <div id="formFields"></div>
+    </section>
+
+    <!-- 平台 + 长度 -->
+    <section class="card" id="configCard" hidden>
+      <h2 class="card-title">发布配置</h2>
+
+      <label class="field-label" for="platforms">目标平台（空格分隔）</label>
+      <input type="text" id="platforms" placeholder="小红书 抖音 B站 小黑盒" autocomplete="off">
+
+      <label class="field-label" for="lengthSelect">文案长度</label>
+      <div class="length-row">
+        <select id="lengthSelect">
+          <option value="短">短（约 50 字）</option>
+          <option value="中" selected>中（约 200 字）</option>
+          <option value="长">长（约 500 ~ 2000 字）</option>
+          <option value="自定义">自定义字数范围</option>
+        </select>
+        <input type="text" id="customLength" placeholder="如 100-300 或 800" hidden>
+      </div>
+    </section>
+
+    <button id="generateBtn" hidden>生成文案</button>
+    <div id="status" class="status" hidden></div>
+
+    <!-- 结果 -->
+    <section class="card" id="resultCard" hidden>
+      <h2 class="card-title">生成结果</h2>
+      <div id="result"></div>
+    </section>
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
