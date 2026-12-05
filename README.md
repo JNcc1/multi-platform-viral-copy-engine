@@ -190,6 +190,12 @@ pytest
 
 ---
 
+## 🔄 更新说明
+
+版本记录见 [CHANGELOG.md](CHANGELOG.md)。
+
+---
+
 ## 📄 License
 
 个人学习 / 演示项目。

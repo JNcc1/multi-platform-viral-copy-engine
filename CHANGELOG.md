@@ -1,0 +1,35 @@
+# 更新说明
+
+本文件记录项目的版本变更，便于在 GitHub 上直接查看迭代过程。
+
+## v0.2.0 - 2026-12-05
+
+对应提交：`428b899`（测试与工程规范）
+
+### 新增
+- `tests/test_app.py`：22 个 pytest 用例，覆盖工具函数、请求校验与全部主要 API
+- `requirements-dev.txt`：分离开发与测试依赖
+- `pytest.ini`：统一 pytest 运行配置
+- `.github/workflows/test.yml`：push 到 `main` 或提交 PR 时自动运行测试
+- `CHANGELOG.md`：本更新说明
+
+### 变更
+- `README.md`：补全实际接口列表（SSE、refine、RAG、history）
+- `README.md`：新增「测试与工程规范」章节
+
+### 修复
+- `app.py`：模块注释中的模型名称由「DeepSeek」修正为「兼容 OpenAI 格式的大模型（默认智谱 GLM）」
+
+## v0.1.0 - 2026-12-05
+
+对应提交：`b987b77`（初始可用版本）
+
+### 新增
+- FastAPI 后端 + 原生前端，同源部署
+- 4 类意图路由与平台差异化 Prompt，结构化 JSON 输出
+- SSE 流式生成、多轮 refine
+- Tavily 联网搜索增强，失败时自动降级
+- 内存向量 RAG：文本切块、智谱 embedding、余弦相似度
+- SQLite 生成历史
+- Dockerfile / docker-compose 与 PyInstaller 打包配置
+- 规则化评测脚本 `eval.py`
