@@ -16,4 +16,7 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements-dev.txt
       - name: Run tests
-        run: pytest
+        run: |
+          set -o pipefail
+          pytest -v 2>&1 | tee pytest-output.txt
+          cat pytest-output.txt >> "$GITHUB_STEP_SUMMARY"
