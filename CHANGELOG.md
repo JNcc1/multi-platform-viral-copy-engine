@@ -2,6 +2,19 @@
 
 本文件记录项目的版本变更，便于在 GitHub 上直接查看迭代过程。
 
+## v0.3.0 - 2026-12-15
+
+对应提交：文档与仓库专业化
+
+### 新增
+- `assets/demo.png`：应用首页截图，用于 README 展示
+- `CONTRIBUTING.md`：贡献指南
+- `.editorconfig`：统一的编辑器代码风格规范
+- `.gitignore`：补充 `.pytest_cache/`、`.coverage`、`htmlcov/` 等忽略规则
+
+### 变更
+- `README.md`：新增徽章、界面预览、Docker 部署说明，重构目录结构与 License 信息
+
 ## v0.2.1 - 2026-12-05
 
 对应提交：CI 修复
