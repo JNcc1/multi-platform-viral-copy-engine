@@ -2,6 +2,21 @@
 
 本文件记录项目的版本变更，便于在 GitHub 上直接查看迭代过程。
 
+## v0.4.0 - 2026-12-16
+
+对应提交：后端异步化与 RAG 持久化升级
+
+### 新增
+- 全链路异步：LLM / Tavily 搜索 / embedding 均改用 `httpx.AsyncClient`
+- RAG 知识库持久化到 SQLite，支持多文档管理，服务重启不丢失
+- 环境变量配置（`.env` / `.env.example`）与请求日志中间件
+- pytest-cov 行覆盖率统计
+
+### 变更
+- `requirements.txt`：用 `httpx` + `python-dotenv` 替换 `requests`
+- `README.md`：更新架构图、技术栈、配置说明与接口文档
+- `tests/test_app.py`：适配异步接口，新增多文档、搜索查询等用例（29 个）
+
 ## v0.3.0 - 2026-12-15
 
 对应提交：文档与仓库专业化

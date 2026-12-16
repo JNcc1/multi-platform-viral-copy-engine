@@ -7,6 +7,10 @@
 - 提供 POST /api/generate 接口：接收意图、素材、平台、长度，调用兼容 OpenAI 格式的大模型生成（默认智谱 GLM）。
 - 托管前端静态文件（frontend/ 目录），实现前后端同源联调。
 - API Key 由前端传入（不落盘、不写日志）。
+- 全链路异步：LLM / 搜索 / embedding 均使用 httpx.AsyncClient，避免阻塞事件循环。
+- RAG 知识库持久化到 SQLite，支持多文档管理，服务重启不丢失。
+
+配置：支持通过环境变量或 .env 文件覆盖（见 .env.example）。
 
 启动方式：
     pip install -r requirements.txt
@@ -22,13 +26,18 @@ import sys
 import time
 import math
 import sqlite3
+import asyncio
+import logging
 
-import requests
-from fastapi import FastAPI, HTTPException
+import httpx
+from dotenv import load_dotenv
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from typing import List, Dict, Any
+
+load_dotenv()
 
 
 # 资源路径兼容：PyInstaller 打包成 exe 后，静态文件会解压到 sys._MEIPASS 临时目录
@@ -38,13 +47,31 @@ def resource_path(relative: str) -> str:
 
 
 # ============================================================================
-# 配置
+# 配置（支持通过环境变量 / .env 覆盖）
 # ============================================================================
 
-API_BASE = "https://open.bigmodel.cn/api/paas/v4"
-MODEL = "glm-4-flash"
-REQUEST_TIMEOUT = 120
+API_BASE = os.getenv("API_BASE", "https://open.bigmodel.cn/api/paas/v4")
+MODEL = os.getenv("MODEL", "glm-4-flash")
+REQUEST_TIMEOUT = float(os.getenv("REQUEST_TIMEOUT", "120"))
+LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
 DEFAULT_PLATFORMS = ["小红书", "抖音", "B站", "小黑盒"]
+
+logging.basicConfig(
+    level=getattr(logging, LOG_LEVEL, logging.INFO),
+    format="%(asctime)s %(levelname)s %(name)s %(message)s",
+)
+logger = logging.getLogger("aicopy")
+
+
+def data_dir() -> str:
+    """返回数据目录：打包成 exe 时指向 exe 所在目录，否则指向源码目录。"""
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(sys.executable)
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+DATA_DIR = data_dir()
+
 
 # ============================================================================
 # 提示词（去AI味）
@@ -166,12 +193,18 @@ def build_user_prompt(intent: str, data: Dict[str, Any], search_text: str = "") 
     return f"【要运营的 App】\n{data.get('app', '')}\n\n【对比竞品（空格分隔，可空）】\n{competitors}"
 
 
-def call_llm(api_key: str, system_prompt: str, user_prompt: str) -> dict:
-    url = f"{API_BASE}/chat/completions"
-    headers = {
+# ============================================================================
+# LLM 调用层（异步）
+# ============================================================================
+
+def _llm_headers(api_key: str) -> dict:
+    return {
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
     }
+
+
+def _llm_payload(system_prompt: str, user_prompt: str, stream: bool = False) -> dict:
     payload = {
         "model": MODEL,
         "messages": [
@@ -181,11 +214,22 @@ def call_llm(api_key: str, system_prompt: str, user_prompt: str) -> dict:
         "temperature": 0.9,
         "response_format": {"type": "json_object"},
     }
+    if stream:
+        payload["stream"] = True
+    return payload
 
+
+async def call_llm(api_key: str, system_prompt: str, user_prompt: str) -> dict:
+    url = f"{API_BASE}/chat/completions"
     last_error = None
     for attempt in range(2):
         try:
-            resp = requests.post(url, headers=headers, json=payload, timeout=REQUEST_TIMEOUT)
+            async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client:
+                resp = await client.post(
+                    url,
+                    headers=_llm_headers(api_key),
+                    json=_llm_payload(system_prompt, user_prompt),
+                )
             resp.raise_for_status()
             data = resp.json()
             content = data["choices"][0]["message"]["content"]
@@ -193,51 +237,39 @@ def call_llm(api_key: str, system_prompt: str, user_prompt: str) -> dict:
         except Exception as e:  # noqa: BLE001
             last_error = e
             if attempt < 1:
-                time.sleep(1 + attempt)
+                await asyncio.sleep(1 + attempt)
                 continue
 
     raise RuntimeError(f"调用模型失败（已重试 1 次）：{last_error}")
 
 
-def call_llm_stream(api_key: str, system_prompt: str, user_prompt: str):
+async def call_llm_stream(api_key: str, system_prompt: str, user_prompt: str):
     """流式调用 LLM，逐段 yield 生成内容（用于 SSE 逐字输出）。"""
     url = f"{API_BASE}/chat/completions"
-    headers = {
-        "Authorization": f"Bearer {api_key}",
-        "Content-Type": "application/json",
-    }
-    payload = {
-        "model": MODEL,
-        "messages": [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt},
-        ],
-        "temperature": 0.9,
-        "response_format": {"type": "json_object"},
-        "stream": True,
-    }
-    resp = requests.post(url, headers=headers, json=payload, timeout=REQUEST_TIMEOUT, stream=True)
-    resp.raise_for_status()
-    for line in resp.iter_lines():
-        if not line:
-            continue
-        try:
-            line_text = line.decode("utf-8")
-        except UnicodeDecodeError:
-            continue
-        if not line_text.startswith("data:"):
-            continue
-        data_str = line_text[5:].strip()
-        if data_str == "[DONE]":
-            break
-        try:
-            chunk = json.loads(data_str)
-        except json.JSONDecodeError:
-            continue
-        delta = chunk.get("choices", [{}])[0].get("delta", {})
-        content = delta.get("content", "")
-        if content:
-            yield content
+    async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client:
+        async with client.stream(
+            "POST",
+            url,
+            headers=_llm_headers(api_key),
+            json=_llm_payload(system_prompt, user_prompt, stream=True),
+        ) as resp:
+            resp.raise_for_status()
+            async for line in resp.aiter_lines():
+                if not line:
+                    continue
+                if not line.startswith("data:"):
+                    continue
+                data_str = line[5:].strip()
+                if data_str == "[DONE]":
+                    break
+                try:
+                    chunk = json.loads(data_str)
+                except json.JSONDecodeError:
+                    continue
+                delta = chunk.get("choices", [{}])[0].get("delta", {})
+                content = delta.get("content", "")
+                if content:
+                    yield content
 
 
 # ============================================================================
@@ -247,18 +279,18 @@ def call_llm_stream(api_key: str, system_prompt: str, user_prompt: str):
 TAVILY_API = "https://api.tavily.com/search"
 
 
-def search_tavily(api_key: str, query: str, max_results: int = 5) -> list:
+async def search_tavily(api_key: str, query: str, max_results: int = 5) -> list:
     """调用 Tavily 搜索，返回 results 列表（每项含 title / url / content 摘要）。"""
-    resp = requests.post(
-        TAVILY_API,
-        json={
-            "api_key": api_key,
-            "query": query,
-            "max_results": max_results,
-            "search_depth": "basic",
-        },
-        timeout=REQUEST_TIMEOUT,
-    )
+    async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client:
+        resp = await client.post(
+            TAVILY_API,
+            json={
+                "api_key": api_key,
+                "query": query,
+                "max_results": max_results,
+                "search_depth": "basic",
+            },
+        )
     resp.raise_for_status()
     data = resp.json()
     return data.get("results", []) or []
@@ -288,24 +320,74 @@ def build_search_query(intent: str, data: Dict[str, Any]) -> str:
 
 
 # ============================================================================
-# RAG 知识库（内存向量检索）
+# RAG 知识库（SQLite 持久化向量检索）
 # ============================================================================
 
 EMBEDDING_API = "https://open.bigmodel.cn/api/paas/v4/embeddings"
 EMBEDDING_MODEL = "embedding-2"
-
-# 内存知识库：[{"text": str, "embedding": list[float]}]
-KNOWLEDGE_BASE = []
+RAG_DB = os.path.join(DATA_DIR, "knowledge.db")
 
 
-def get_embedding(api_key: str, text: str) -> list:
-    """调用智谱 embedding 接口，返回向量。"""
-    resp = requests.post(
-        EMBEDDING_API,
-        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-        json={"model": EMBEDDING_MODEL, "input": text},
-        timeout=REQUEST_TIMEOUT,
+def _connect_rag():
+    conn = sqlite3.connect(RAG_DB)
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS rag_docs ("
+        "id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, created_at TEXT)"
     )
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS rag_chunks ("
+        "id INTEGER PRIMARY KEY AUTOINCREMENT, doc_id INTEGER, text TEXT, embedding TEXT)"
+    )
+    return conn
+
+
+def _add_document(name: str, chunks: list) -> int:
+    conn = _connect_rag()
+    cur = conn.execute(
+        "INSERT INTO rag_docs (name, created_at) VALUES (?, ?)",
+        (name, time.strftime("%Y-%m-%d %H:%M:%S")),
+    )
+    doc_id = cur.lastrowid
+    conn.executemany(
+        "INSERT INTO rag_chunks (doc_id, text, embedding) VALUES (?, ?, ?)",
+        [(doc_id, text, json.dumps(vec)) for text, vec in chunks],
+    )
+    conn.commit()
+    conn.close()
+    return doc_id
+
+
+def _load_chunks() -> list:
+    conn = _connect_rag()
+    rows = conn.execute("SELECT text, embedding FROM rag_chunks").fetchall()
+    conn.close()
+    return [{"text": t, "embedding": json.loads(e)} for t, e in rows]
+
+
+def _rag_stats() -> dict:
+    conn = _connect_rag()
+    doc_count = conn.execute("SELECT COUNT(*) FROM rag_docs").fetchone()[0]
+    chunk_count = conn.execute("SELECT COUNT(*) FROM rag_chunks").fetchone()[0]
+    conn.close()
+    return {"documents": doc_count, "chunks": chunk_count}
+
+
+def _clear_rag():
+    conn = _connect_rag()
+    conn.execute("DELETE FROM rag_chunks")
+    conn.execute("DELETE FROM rag_docs")
+    conn.commit()
+    conn.close()
+
+
+async def get_embedding(api_key: str, text: str) -> list:
+    """调用智谱 embedding 接口，返回向量。"""
+    async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client:
+        resp = await client.post(
+            EMBEDDING_API,
+            headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+            json={"model": EMBEDDING_MODEL, "input": text},
+        )
     resp.raise_for_status()
     data = resp.json()
     return data["data"][0]["embedding"]
@@ -336,15 +418,16 @@ def chunk_text(text: str, chunk_size: int = 500, overlap: int = 80) -> list:
     return chunks
 
 
-def retrieve(api_key: str, query: str, top_k: int = 3) -> str:
+async def retrieve(api_key: str, query: str, top_k: int = 3) -> str:
     """检索知识库中与 query 最相关的 top_k 个片段。"""
-    if not KNOWLEDGE_BASE or not query:
+    chunks = _load_chunks()
+    if not chunks or not query:
         return ""
     try:
-        q_vec = get_embedding(api_key, query)
-    except Exception:
+        q_vec = await get_embedding(api_key, query)
+    except Exception:  # noqa: BLE001
         return ""
-    scored = [(cosine_similarity(q_vec, it["embedding"]), it["text"]) for it in KNOWLEDGE_BASE]
+    scored = [(cosine_similarity(q_vec, c["embedding"]), c["text"]) for c in chunks]
     scored.sort(key=lambda x: x[0], reverse=True)
     top = [t for _, t in scored[:top_k]]
     return "\n\n".join(f"【知识库片段 {i + 1}】\n{t}" for i, t in enumerate(top))
@@ -363,14 +446,7 @@ def build_rag_query(intent: str, data: Dict[str, Any]) -> str:
 # SQLite 历史记录
 # ============================================================================
 
-def data_dir() -> str:
-    """返回数据目录：打包成 exe 时指向 exe 所在目录，否则指向源码目录。"""
-    if getattr(sys, "frozen", False):
-        return os.path.dirname(sys.executable)
-    return os.path.dirname(os.path.abspath(__file__))
-
-
-HISTORY_DB = os.path.join(data_dir(), "history.db")
+HISTORY_DB = os.path.join(DATA_DIR, "history.db")
 
 
 def _connect_history():
@@ -402,7 +478,20 @@ def save_history(intent: str, platforms: list, result: dict):
 # FastAPI 应用
 # ============================================================================
 
-app = FastAPI(title="多平台爆款文案生成引擎")
+app = FastAPI(
+    title="多平台爆款文案生成引擎",
+    description="基于大语言模型的多平台内容生成 API（意图路由 + 联网搜索 + RAG + 流式输出）",
+    version="0.4.0",
+)
+
+
+@app.middleware("http")
+async def log_requests(request: Request, call_next):
+    start = time.perf_counter()
+    response = await call_next(request)
+    elapsed = time.perf_counter() - start
+    logger.info("%s %s %s %.3fs", request.method, request.url.path, response.status_code, elapsed)
+    return response
 
 
 class GenerateRequest(BaseModel):
@@ -414,8 +503,8 @@ class GenerateRequest(BaseModel):
     search_key: str = ""
 
 
-def prepare_generation(req: GenerateRequest):
-    """校验 + 联网搜索 + 组装 prompt，返回 (platforms, system_prompt, user_prompt)。"""
+async def prepare_generation(req: GenerateRequest):
+    """校验 + 联网搜索 + RAG 检索 + 组装 prompt，返回 (platforms, system_prompt, user_prompt)。"""
     if req.intent not in ("1", "2", "3", "4"):
         raise HTTPException(status_code=400, detail="无效的意图序号")
 
@@ -431,9 +520,10 @@ def prepare_generation(req: GenerateRequest):
         query = build_search_query(req.intent, req.data)
         if query:
             try:
-                results = search_tavily(search_key, query, 5)
+                results = await search_tavily(search_key, query, 5)
                 search_text = format_search_results(results)
             except Exception:  # noqa: BLE001 搜索失败降级，不阻断整体流程
+                logger.warning("Tavily 搜索失败，已降级", exc_info=True)
                 search_text = ""
 
     # 意图1 既没贴内容也没搜到东西时，给出友好提示
@@ -442,10 +532,10 @@ def prepare_generation(req: GenerateRequest):
 
     # RAG 检索（知识库非空时）
     rag_text = ""
-    if KNOWLEDGE_BASE:
+    if _rag_stats()["chunks"] > 0:
         rag_query = build_rag_query(req.intent, req.data)
         if rag_query:
-            rag_text = retrieve(req.api_key.strip(), rag_query, 3)
+            rag_text = await retrieve(req.api_key.strip(), rag_query, 3)
 
     system_prompt = build_system_prompt(req.intent, platforms, req.length_desc)
     user_prompt = build_user_prompt(req.intent, req.data, search_text)
@@ -455,10 +545,10 @@ def prepare_generation(req: GenerateRequest):
 
 
 @app.post("/api/generate")
-def generate(req: GenerateRequest):
-    platforms, system_prompt, user_prompt = prepare_generation(req)
+async def generate(req: GenerateRequest):
+    platforms, system_prompt, user_prompt = await prepare_generation(req)
     try:
-        result = call_llm(req.api_key.strip(), system_prompt, user_prompt)
+        result = await call_llm(req.api_key.strip(), system_prompt, user_prompt)
     except Exception as e:  # noqa: BLE001
         raise HTTPException(status_code=500, detail=str(e)) from e
     save_history(req.intent, platforms, result)
@@ -466,12 +556,12 @@ def generate(req: GenerateRequest):
 
 
 @app.post("/api/generate/stream")
-def generate_stream(req: GenerateRequest):
-    _platforms, system_prompt, user_prompt = prepare_generation(req)
+async def generate_stream(req: GenerateRequest):
+    _platforms, system_prompt, user_prompt = await prepare_generation(req)
 
-    def event_stream():
+    async def event_stream():
         try:
-            for piece in call_llm_stream(req.api_key.strip(), system_prompt, user_prompt):
+            async for piece in call_llm_stream(req.api_key.strip(), system_prompt, user_prompt):
                 yield f"data: {json.dumps({'delta': piece}, ensure_ascii=False)}\n\n"
             yield "data: [DONE]\n\n"
         except Exception as e:  # noqa: BLE001
@@ -515,7 +605,7 @@ class RefineRequest(BaseModel):
 
 
 @app.post("/api/generate/refine")
-def refine(req: RefineRequest):
+async def refine(req: RefineRequest):
     if not req.api_key or not req.api_key.strip():
         raise HTTPException(status_code=400, detail="API Key 不能为空")
     if not req.feedback or not req.feedback.strip():
@@ -526,7 +616,7 @@ def refine(req: RefineRequest):
     user_prompt = f"【上一轮生成结果】\n{req.previous_result}\n\n【修改意见】\n{req.feedback}"
 
     try:
-        result = call_llm(req.api_key.strip(), system_prompt, user_prompt)
+        result = await call_llm(req.api_key.strip(), system_prompt, user_prompt)
     except Exception as e:  # noqa: BLE001
         raise HTTPException(status_code=500, detail=str(e)) from e
 
@@ -541,10 +631,11 @@ def refine(req: RefineRequest):
 class RagUploadRequest(BaseModel):
     api_key: str
     text: str
+    name: str = ""
 
 
 @app.post("/api/rag/upload")
-def rag_upload(req: RagUploadRequest):
+async def rag_upload(req: RagUploadRequest):
     if not req.api_key or not req.api_key.strip():
         raise HTTPException(status_code=400, detail="API Key 不能为空")
     if not req.text or not req.text.strip():
@@ -554,29 +645,34 @@ def rag_upload(req: RagUploadRequest):
     if not chunks:
         raise HTTPException(status_code=400, detail="知识库内容为空")
 
-    KNOWLEDGE_BASE.clear()
+    embedded = []
     errors = 0
     for ch in chunks:
         try:
-            vec = get_embedding(req.api_key.strip(), ch)
-            KNOWLEDGE_BASE.append({"text": ch, "embedding": vec})
+            vec = await get_embedding(req.api_key.strip(), ch)
+            embedded.append((ch, vec))
         except Exception:  # noqa: BLE001
             errors += 1
 
-    if not KNOWLEDGE_BASE:
+    if not embedded:
         raise HTTPException(status_code=500, detail="知识库向量化失败，请确认 embedding 接口可用（智谱 embedding-2）")
-    return {"chunks": len(KNOWLEDGE_BASE), "errors": errors}
+
+    name = (req.name or "").strip() or f"文档 {time.strftime('%m-%d %H:%M:%S')}"
+    doc_id = _add_document(name, embedded)
+    stats = _rag_stats()
+    return {"doc_id": doc_id, "chunks": len(embedded), "errors": errors, **stats}
 
 
 @app.get("/api/rag/status")
 def rag_status():
-    return {"count": len(KNOWLEDGE_BASE)}
+    stats = _rag_stats()
+    return {"count": stats["chunks"], "documents": stats["documents"]}
 
 
 @app.post("/api/rag/clear")
 def rag_clear():
-    KNOWLEDGE_BASE.clear()
-    return {"count": 0}
+    _clear_rag()
+    return {"count": 0, "documents": 0}
 
 
 @app.get("/api/history")

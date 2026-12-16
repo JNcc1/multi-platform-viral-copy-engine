@@ -1,11 +1,27 @@
 # -*- coding: utf-8 -*-
 """核心工具函数与 API 接口回归测试。"""
 
+import asyncio
+
 import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 import app as app_module
+
+
+@pytest.fixture
+def isolated_db(tmp_path, monkeypatch):
+    """将历史记录与知识库重定向到临时目录，避免污染真实数据。"""
+    monkeypatch.setattr(app_module, "HISTORY_DB", str(tmp_path / "history.db"))
+    monkeypatch.setattr(app_module, "RAG_DB", str(tmp_path / "knowledge.db"))
+    return tmp_path
+
+
+@pytest.fixture
+def client(isolated_db):
+    with TestClient(app_module.app) as test_client:
+        yield test_client
 
 
 # ---------------------------------------------------------------------------
@@ -58,32 +74,48 @@ def test_cosine_similarity_zero_vector():
     assert app_module.cosine_similarity([0, 0], [1, 1]) == 0.0
 
 
+@pytest.mark.parametrize("intent,data,expected", [
+    ("1", {"search_query": "GPT-5"}, "GPT-5"),
+    ("1", {}, "AI 最新资讯 新闻"),
+    ("3", {"title": "Transformer"}, "Transformer"),
+    ("2", {}, ""),
+])
+def test_build_search_query(intent, data, expected):
+    assert app_module.build_search_query(intent, data) == expected
+
+
+def test_build_user_prompt_intent4():
+    out = app_module.build_user_prompt("4", {"app": "某App", "competitors": "A B"})
+    assert "某App" in out
+    assert "A B" in out
+
+
 # ---------------------------------------------------------------------------
 # 请求校验与 Prompt 组装
 # ---------------------------------------------------------------------------
 
-def test_prepare_generation_rejects_invalid_intent():
+def test_prepare_generation_rejects_invalid_intent(isolated_db):
     req = app_module.GenerateRequest(api_key="k", intent="9", data={})
     with pytest.raises(HTTPException) as exc:
-        app_module.prepare_generation(req)
+        asyncio.run(app_module.prepare_generation(req))
     assert exc.value.status_code == 400
 
 
-def test_prepare_generation_rejects_empty_api_key():
+def test_prepare_generation_rejects_empty_api_key(isolated_db):
     req = app_module.GenerateRequest(api_key="  ", intent="2", data={})
     with pytest.raises(HTTPException) as exc:
-        app_module.prepare_generation(req)
+        asyncio.run(app_module.prepare_generation(req))
     assert exc.value.status_code == 400
 
 
-def test_prepare_generation_intent1_requires_content_or_search():
+def test_prepare_generation_intent1_requires_content_or_search(isolated_db):
     req = app_module.GenerateRequest(api_key="k", intent="1", data={"title": "某新闻"})
     with pytest.raises(HTTPException) as exc:
-        app_module.prepare_generation(req)
+        asyncio.run(app_module.prepare_generation(req))
     assert "请粘贴资讯内容" in exc.value.detail
 
 
-def test_prepare_generation_valid_returns_prompts():
+def test_prepare_generation_valid_returns_prompts(isolated_db):
     req = app_module.GenerateRequest(
         api_key="k",
         intent="2",
@@ -91,15 +123,15 @@ def test_prepare_generation_valid_returns_prompts():
         platforms=["小红书"],
         length_desc="约100字",
     )
-    platforms, system_prompt, user_prompt = app_module.prepare_generation(req)
+    platforms, system_prompt, user_prompt = asyncio.run(app_module.prepare_generation(req))
     assert platforms == ["小红书"]
     assert "小红书" in system_prompt
     assert "约100字" in system_prompt
     assert "某工具" in user_prompt
 
 
-def test_prepare_generation_search_failure_degrades(monkeypatch):
-    def boom(*args, **kwargs):
+def test_prepare_generation_search_failure_degrades(isolated_db, monkeypatch):
+    async def boom(*args, **kwargs):
         raise RuntimeError("tavily down")
 
     monkeypatch.setattr(app_module, "search_tavily", boom)
@@ -109,27 +141,24 @@ def test_prepare_generation_search_failure_degrades(monkeypatch):
         data={"title": "某新闻", "content": "新闻正文"},
         search_key="tvly-test",
     )
-    platforms, _system_prompt, user_prompt = app_module.prepare_generation(req)
+    platforms, _system_prompt, user_prompt = asyncio.run(app_module.prepare_generation(req))
     assert len(platforms) == 4
     assert "新闻正文" in user_prompt
+
+
+def test_retrieve_empty_when_no_chunks(isolated_db):
+    assert asyncio.run(app_module.retrieve("k", "查询")) == ""
 
 
 # ---------------------------------------------------------------------------
 # API 接口
 # ---------------------------------------------------------------------------
 
-@pytest.fixture
-def client(tmp_path, monkeypatch):
-    monkeypatch.setattr(app_module, "HISTORY_DB", str(tmp_path / "history.db"))
-    monkeypatch.setattr(app_module, "KNOWLEDGE_BASE", [])
-    with TestClient(app_module.app) as test_client:
-        yield test_client
-
-
 def test_generate_endpoint(client, monkeypatch):
-    monkeypatch.setattr(
-        app_module, "call_llm", lambda *args, **kwargs: {"小红书": "测试文案"}
-    )
+    async def fake_llm(*args, **kwargs):
+        return {"小红书": "测试文案"}
+
+    monkeypatch.setattr(app_module, "call_llm", fake_llm)
     resp = client.post(
         "/api/generate",
         json={
@@ -146,9 +175,10 @@ def test_generate_endpoint(client, monkeypatch):
 
 
 def test_history_endpoint_records_generation(client, monkeypatch):
-    monkeypatch.setattr(
-        app_module, "call_llm", lambda *args, **kwargs: {"小红书": "测试文案"}
-    )
+    async def fake_llm(*args, **kwargs):
+        return {"小红书": "测试文案"}
+
+    monkeypatch.setattr(app_module, "call_llm", fake_llm)
     client.post(
         "/api/generate",
         json={
@@ -165,7 +195,7 @@ def test_history_endpoint_records_generation(client, monkeypatch):
 
 
 def test_generate_stream_endpoint(client, monkeypatch):
-    def fake_stream(*args, **kwargs):
+    async def fake_stream(*args, **kwargs):
         yield '{"小红书": "'
         yield '测试文案"}'
 
@@ -186,9 +216,10 @@ def test_generate_stream_endpoint(client, monkeypatch):
 
 
 def test_refine_endpoint(client, monkeypatch):
-    monkeypatch.setattr(
-        app_module, "call_llm", lambda *args, **kwargs: {"小红书": "修改后文案"}
-    )
+    async def fake_llm(*args, **kwargs):
+        return {"小红书": "修改后文案"}
+
+    monkeypatch.setattr(app_module, "call_llm", fake_llm)
     resp = client.post(
         "/api/generate/refine",
         json={
@@ -203,14 +234,32 @@ def test_refine_endpoint(client, monkeypatch):
 
 
 def test_rag_upload_status_clear(client, monkeypatch):
-    monkeypatch.setattr(
-        app_module, "get_embedding", lambda api_key, text: [1.0, 0.0]
-    )
+    async def fake_embedding(api_key, text):
+        return [1.0, 0.0]
+
+    monkeypatch.setattr(app_module, "get_embedding", fake_embedding)
     resp = client.post(
         "/api/rag/upload",
-        json={"api_key": "k", "text": "abcdefghij"},
+        json={"api_key": "k", "text": "abcdefghij", "name": "文档A"},
     )
     assert resp.status_code == 200
     assert resp.json()["chunks"] == 1
-    assert client.get("/api/rag/status").json()["count"] == 1
+    assert resp.json()["documents"] == 1
+
+    status = client.get("/api/rag/status").json()
+    assert status["count"] == 1
+    assert status["documents"] == 1
+
     assert client.post("/api/rag/clear").json()["count"] == 0
+
+
+def test_rag_supports_multiple_documents(client, monkeypatch):
+    async def fake_embedding(api_key, text):
+        return [1.0, 0.0]
+
+    monkeypatch.setattr(app_module, "get_embedding", fake_embedding)
+    client.post("/api/rag/upload", json={"api_key": "k", "text": "abcdefghij", "name": "A"})
+    client.post("/api/rag/upload", json={"api_key": "k", "text": "klmnopqrst", "name": "B"})
+    status = client.get("/api/rag/status").json()
+    assert status["documents"] == 2
+    assert status["count"] == 2
