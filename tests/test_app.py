@@ -263,3 +263,97 @@ def test_rag_supports_multiple_documents(client, monkeypatch):
     status = client.get("/api/rag/status").json()
     assert status["documents"] == 2
     assert status["count"] == 2
+
+
+# ---------------------------------------------------------------------------
+# Agent 编排
+# ---------------------------------------------------------------------------
+
+GOOD_COPY = (
+    "这是一段足够长的测试文案，我觉得这个工具真的挺实用，平时写东西能省不少时间，"
+    "你也可以试试看，感觉还挺顺手的。"
+)
+
+
+def test_agent_run_endpoint(client, monkeypatch):
+    calls = {"n": 0}
+
+    async def fake_llm(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return {
+                "intent": "2",
+                "search_query": "",
+                "platforms": ["小红书"],
+                "data": {"name": "某工具", "info": "一个测试工具"},
+            }
+        return {"小红书": GOOD_COPY}
+
+    monkeypatch.setattr(app_module, "call_llm", fake_llm)
+    resp = client.post(
+        "/api/agent/run",
+        json={"api_key": "k", "goal": "给某工具写小红书推广文案", "max_revisions": 0},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    names = [s["step"] for s in body["steps"]]
+    assert names[:4] == ["plan", "tools", "generate", "critic"]
+    assert body["result"]["小红书"] == GOOD_COPY
+    assert "average" in body["evaluation"]
+
+
+def test_agent_revises_low_score(client, monkeypatch):
+    responses = [
+        {
+            "intent": "2",
+            "search_query": "",
+            "platforms": ["小红书"],
+            "data": {"name": "某工具", "info": "一个测试工具"},
+        },
+        {"小红书": "好"},
+        {"小红书": GOOD_COPY},
+    ]
+    idx = {"i": 0}
+
+    async def fake_llm(*args, **kwargs):
+        item = responses[min(idx["i"], len(responses) - 1)]
+        idx["i"] += 1
+        return item
+
+    monkeypatch.setattr(app_module, "call_llm", fake_llm)
+    resp = client.post(
+        "/api/agent/run",
+        json={"api_key": "k", "goal": "写推广文案", "max_revisions": 1},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    names = [s["step"] for s in body["steps"]]
+    assert "revise" in names
+    assert body["revisions"] == 1
+    assert body["evaluation"]["average"] >= 4.0
+
+
+def test_agent_planner_fallback(client, monkeypatch):
+    calls = {"n": 0}
+
+    async def fake_llm(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("planner down")
+        return {"小红书": GOOD_COPY}
+
+    monkeypatch.setattr(app_module, "call_llm", fake_llm)
+    resp = client.post(
+        "/api/agent/run",
+        json={"api_key": "k", "goal": "写推广文案", "platforms": ["小红书"], "max_revisions": 0},
+    )
+    assert resp.status_code == 200
+    steps = resp.json()["steps"]
+    assert steps[0]["step"] == "plan"
+    assert steps[0]["status"] == "fallback"
+    assert steps[0]["detail"]["reason"] == "planner down"
+
+
+def test_agent_rejects_empty_goal(client):
+    resp = client.post("/api/agent/run", json={"api_key": "k", "goal": "  "})
+    assert resp.status_code == 400

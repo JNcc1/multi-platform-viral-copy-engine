@@ -22,6 +22,7 @@
 - **全链路异步**：LLM / 搜索 / embedding 均基于 `httpx.AsyncClient`，不阻塞事件循环
 - **流式输出（SSE）**：`stream=True` 逐 token 生成，前端流式接收
 - **多轮对话 / 上下文管理**：基于上一轮结果继续修改（refine）
+- **Agent 编排**：Plan（规划）→ Tools（联网搜索 / RAG）→ Generate（生成）→ Critic（规则自评）→ Revise（低分自动修订），返回完整步骤 trace
 - **RAG 知识库（持久化）**：多文档上传 → 切块 → embedding（智谱）→ SQLite 持久化 → 余弦相似度检索 → 增强生成
 - **联网搜索增强**：接入 Tavily API，意图 1/3 可先检索再生成（失败自动降级）
 - **多模型兼容**：OpenAI 兼容格式，支持 DeepSeek / 智谱 GLM 等
@@ -46,7 +47,8 @@ flowchart LR
     end
 
     subgraph 后端["后端（FastAPI · app.py · 全异步）"]
-        API["/api/generate"]
+        API["/api/generate · /api/agent/run"]
+        AGENT["Agent 编排（Plan / Tools / Critic / Revise）"]
         ROUTER["意图路由 & Prompt 组装"]
         SEARCH["Tavily 联网搜索"]
         RAG["RAG 知识库（SQLite 持久化）"]
@@ -62,6 +64,8 @@ flowchart LR
     UI --> API
     FORM --> API
     API --> ROUTER
+    API --> AGENT
+    AGENT --> ROUTER
     ROUTER --> SEARCH
     ROUTER --> RAG
     ROUTER --> LLM
@@ -71,7 +75,9 @@ flowchart LR
     API --> RESULT
 ```
 
-**数据流**：前端填 API Key + 选意图 + 贴素材 → `POST /api/generate` → 后端按意图组装 System Prompt（含平台调性/字数/去 AI 味）→（可选）Tavily 检索补充 + RAG 知识库增强 → 调用 LLM（OpenAI 兼容）→ 返回 JSON → 前端渲染各平台文案 + 标签 + 图文提示词。
+**数据流（生成）**：前端填 API Key + 选意图 + 贴素材 → `POST /api/generate` → 后端按意图组装 System Prompt（含平台调性/字数/去 AI 味）→（可选）Tavily 检索补充 + RAG 知识库增强 → 调用 LLM（OpenAI 兼容）→ 返回 JSON → 前端渲染各平台文案 + 标签 + 图文提示词。
+
+**数据流（Agent）**：`POST /api/agent/run` 接收自然语言目标 → 规划器拆解意图与素材 → 自动调用搜索 / RAG 工具 → 生成文案 → 规则 Critic 打分 → 低于阈值时自动修订 → 返回结果、评分与完整步骤 trace。
 
 ## 🛠 技术栈
 
@@ -82,6 +88,7 @@ flowchart LR
 | LLM | OpenAI 兼容 API（DeepSeek、智谱 GLM 等） |
 | 搜索 | Tavily API |
 | 向量检索 | 智谱 Embedding + 纯 Python 余弦相似度 + SQLite |
+| Agent 编排 | 自研 Plan → Tools → Generate → Critic → Revise 工作流（无 LangChain 依赖） |
 | 测试 | pytest / pytest-cov / FastAPI TestClient |
 | 配置 | python-dotenv / 环境变量 / .env |
 | 打包 | PyInstaller |
@@ -179,6 +186,7 @@ MODEL=glm-4-flash
 | GET | `/api/rag/status` | 查看知识库文档数与片段数 |
 | POST | `/api/rag/clear` | 清空知识库 |
 | GET | `/api/history` | 查询最近生成历史 |
+| POST | `/api/agent/run` | Agent 编排：规划 → 工具调用 → 生成 → 自评 → 自动修订 |
 
 **请求体示例**：
 
@@ -193,6 +201,34 @@ MODEL=glm-4-flash
 }
 ```
 
+## 🤖 Agent 工作流
+
+`POST /api/agent/run` 面向自然语言目标，自动完成多阶段编排，并返回可观测的步骤 trace：
+
+| 阶段 | 说明 |
+|---|---|
+| `plan` | 规划器 LLM 将目标拆解为意图、平台、搜索关键词与结构化素材；失败时自动降级 |
+| `tools` | 按计划调用 Tavily 联网搜索与持久化 RAG 检索，失败自动跳过 |
+| `generate` | 复用意图路由与 Prompt 工程生成多平台文案 |
+| `critic` | 调用 `eval.py` 规则评分，从长度、AI 味等 5 个维度自评 |
+| `revise` | 平均分低于 4.0 时自动修订，最多 2 轮，并重新评分 |
+
+请求示例：
+
+```json
+{
+  "api_key": "sk-xxx",
+  "goal": "给一款 AI 写作工具写小红书和抖音推广文案",
+  "search_key": "tvly-xxx",
+  "platforms": ["小红书", "抖音"],
+  "max_revisions": 1
+}
+```
+
+返回包含 `plan`、`steps`（每步状态与细节）、`result`（最终文案）、`evaluation`（评分与问题）与 `revisions`（修订次数）。
+
+---
+
 ## ✅ 测试与工程规范
 
 ```bash
@@ -203,7 +239,7 @@ pip install -r requirements-dev.txt
 pytest
 ```
 
-测试覆盖 JSON 解析、文本切块、余弦相似度、请求校验、搜索降级，以及 `/api/generate`、`/api/generate/stream`、`/api/generate/refine`、`/api/rag/*`、`/api/history` 等接口；所有外部 LLM / embedding 调用均已 mock，运行不产生费用。`pytest-cov` 会输出行覆盖率（当前约 72%）。
+测试覆盖 JSON 解析、文本切块、余弦相似度、请求校验、搜索降级，以及 `/api/generate`、`/api/generate/stream`、`/api/generate/refine`、`/api/rag/*`、`/api/agent/run`、`/api/history` 等接口；所有外部 LLM / embedding 调用均已 mock，运行不产生费用。当前共 33 个用例，`pytest-cov` 行覆盖率约 72%。
 
 推送到 `main` 或提交 PR 时，GitHub Actions 会自动运行同一套测试（见 `.github/workflows/test.yml`）。
 

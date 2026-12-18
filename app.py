@@ -37,6 +37,8 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from typing import List, Dict, Any
 
+from eval import score_text
+
 load_dotenv()
 
 
@@ -222,7 +224,7 @@ def _llm_payload(system_prompt: str, user_prompt: str, stream: bool = False) -> 
 async def call_llm(api_key: str, system_prompt: str, user_prompt: str) -> dict:
     url = f"{API_BASE}/chat/completions"
     last_error = None
-    for attempt in range(2):
+    for attempt in range(3):
         try:
             async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client:
                 resp = await client.post(
@@ -236,11 +238,11 @@ async def call_llm(api_key: str, system_prompt: str, user_prompt: str) -> dict:
             return extract_json(content)
         except Exception as e:  # noqa: BLE001
             last_error = e
-            if attempt < 1:
-                await asyncio.sleep(1 + attempt)
+            if attempt < 2:
+                await asyncio.sleep(2 ** attempt)
                 continue
 
-    raise RuntimeError(f"调用模型失败（已重试 1 次）：{last_error}")
+    raise RuntimeError(f"调用模型失败（已重试 2 次）：{last_error}")
 
 
 async def call_llm_stream(api_key: str, system_prompt: str, user_prompt: str):
@@ -481,7 +483,7 @@ def save_history(intent: str, platforms: list, result: dict):
 app = FastAPI(
     title="多平台爆款文案生成引擎",
     description="基于大语言模型的多平台内容生成 API（意图路由 + 联网搜索 + RAG + 流式输出）",
-    version="0.4.0",
+    version="0.5.0",
 )
 
 
@@ -699,6 +701,206 @@ def history(limit: int = 20):
             for r in rows
         ]
     }
+
+
+# ============================================================================
+# Agent 编排（Plan → Tools → Generate → Critic → Revise）
+# ============================================================================
+
+AGENT_PLANNER_PROMPT = """你是内容运营 Agent 的「规划器」。根据用户目标，判断最合适的意图序号，并提取结构化素材。
+
+意图序号：
+1 = AI 资讯/新闻
+2 = AI 工具分享
+3 = AI 论文解读
+4 = App 运营推广
+
+只返回一个合法 JSON 对象，不要任何多余文字：
+{
+  "intent": "1|2|3|4",
+  "search_query": "联网搜索关键词，没有则空字符串",
+  "platforms": ["小红书", "抖音"],
+  "data": { ... }
+}
+
+data 字段按意图填写：
+- 意图 1：title, content
+- 意图 2：name, info, review
+- 意图 3：title, content, ref
+- 意图 4：app, competitors
+用户目标未提供足够素材时，可基于目标合理整理关键信息，但不要编造具体数据。
+platforms 未指定时使用 ["小红书", "抖音", "B站", "小黑盒"]。
+"""
+
+AGENT_REVISE_THRESHOLD = 4.0
+
+
+class AgentRequest(BaseModel):
+    api_key: str
+    goal: str
+    search_key: str = ""
+    platforms: List[str] = Field(default_factory=lambda: list(DEFAULT_PLATFORMS))
+    length_desc: str = "约200字（中）"
+    max_revisions: int = 1
+
+
+def _fallback_plan(req: AgentRequest) -> dict:
+    goal = req.goal.strip()
+    return {
+        "intent": "2",
+        "search_query": "",
+        "platforms": list(req.platforms),
+        "data": {"name": goal[:40], "info": goal},
+    }
+
+
+def _normalize_plan(raw: dict, req: AgentRequest) -> dict:
+    intent = str(raw.get("intent", "2"))
+    if intent not in ("1", "2", "3", "4"):
+        intent = "2"
+    raw_platforms = raw.get("platforms")
+    if not isinstance(raw_platforms, list):
+        raw_platforms = req.platforms
+    platforms = [str(p).strip() for p in raw_platforms if p and str(p).strip()]
+    data = raw.get("data") if isinstance(raw.get("data"), dict) else {}
+    return {
+        "intent": intent,
+        "search_query": (raw.get("search_query") or "").strip(),
+        "platforms": platforms or list(DEFAULT_PLATFORMS),
+        "data": data,
+    }
+
+
+def evaluate_result(result: dict) -> dict:
+    """使用 eval.py 的规则化评分对生成结果做 Critic 评估。"""
+    scores = {}
+    issues = []
+    for key, val in result.items():
+        if key in ("引流标签", "图文提示词"):
+            continue
+        if isinstance(val, str) and val.strip():
+            score, item_issues = score_text(val)
+            scores[key] = score
+            for issue in item_issues:
+                issues.append(f"{key}：{issue}")
+    average = round(sum(scores.values()) / len(scores), 2) if scores else 0.0
+    return {"average": average, "scores": scores, "issues": issues}
+
+
+async def run_agent(req: AgentRequest) -> dict:
+    """Plan → Tools → Generate → Critic → Revise 的多阶段 Agent 工作流。"""
+    if not req.api_key or not req.api_key.strip():
+        raise HTTPException(status_code=400, detail="API Key 不能为空")
+    if not req.goal or not req.goal.strip():
+        raise HTTPException(status_code=400, detail="目标不能为空")
+
+    api_key = req.api_key.strip()
+    steps = []
+
+    # Step 1: Plan（规划器）
+    try:
+        raw_plan = await call_llm(api_key, AGENT_PLANNER_PROMPT, f"【用户目标】\n{req.goal.strip()}")
+        plan = _normalize_plan(raw_plan, req)
+        steps.append({
+            "step": "plan",
+            "status": "ok",
+            "detail": {
+                "intent": plan["intent"],
+                "platforms": plan["platforms"],
+                "search_query": plan["search_query"],
+            },
+        })
+    except Exception as e:  # noqa: BLE001
+        plan = _fallback_plan(req)
+        steps.append({"step": "plan", "status": "fallback", "detail": {"reason": str(e)}})
+
+    intent = plan["intent"]
+    platforms = plan["platforms"]
+
+    # Step 2: Tools（联网搜索 + RAG 检索）
+    search_text = ""
+    search_status = "skipped"
+    search_key = (req.search_key or "").strip()
+    if search_key and plan["search_query"]:
+        try:
+            results = await search_tavily(search_key, plan["search_query"], 5)
+            search_text = format_search_results(results)
+            search_status = "ok"
+        except Exception:  # noqa: BLE001
+            search_status = "fallback"
+            logger.warning("Agent 联网搜索失败，已降级", exc_info=True)
+
+    rag_text = ""
+    rag_status = "skipped"
+    if _rag_stats()["chunks"] > 0:
+        rag_query = build_rag_query(intent, plan["data"])
+        if rag_query:
+            rag_text = await retrieve(api_key, rag_query, 3)
+            rag_status = "ok" if rag_text else "fallback"
+    steps.append({"step": "tools", "status": "ok", "detail": {"search": search_status, "rag": rag_status}})
+
+    # 意图 1 且既无内容、又无搜索结果时，自动降级为工具分享意图，避免空素材生成
+    if intent == "1" and not (plan["data"].get("content") or "").strip() and not search_text:
+        intent = "2"
+        plan["data"] = {"name": req.goal.strip()[:40], "info": req.goal.strip()}
+        steps.append({"step": "plan_adjust", "status": "fallback", "detail": {"reason": "意图1缺少素材，转为工具分享"}})
+
+    # Step 3: Generate（生成）
+    system_prompt = build_system_prompt(intent, platforms, req.length_desc)
+    user_prompt = build_user_prompt(intent, plan["data"], search_text)
+    if rag_text:
+        user_prompt += f"\n\n【参考知识库资料（请优先结合）】\n{rag_text}"
+    try:
+        result = await call_llm(api_key, system_prompt, user_prompt)
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(status_code=500, detail=str(e)) from e
+    steps.append({"step": "generate", "status": "ok", "detail": {"intent": intent, "platforms": platforms}})
+
+    # Step 4: Critic（规则化自评）
+    evaluation = evaluate_result(result)
+    steps.append({"step": "critic", "status": "ok", "detail": evaluation})
+
+    # Step 5: Revise（自评低于阈值时自动修订，最多 2 次）
+    revisions = 0
+    max_revisions = max(0, min(req.max_revisions, 2))
+    while evaluation["average"] < AGENT_REVISE_THRESHOLD and revisions < max_revisions:
+        if evaluation["issues"]:
+            feedback = "请针对以下问题改进：" + "；".join(evaluation["issues"])
+        else:
+            feedback = "请整体再优化得更自然、更像真人分享。"
+        refine_system = build_refine_system_prompt(platforms, req.length_desc)
+        refine_user = (
+            f"【上一轮生成结果】\n{json.dumps(result, ensure_ascii=False)}\n\n"
+            f"【修改意见】\n{feedback}"
+        )
+        try:
+            revised = await call_llm(api_key, refine_system, refine_user)
+        except Exception as e:  # noqa: BLE001
+            steps.append({"step": "revise", "status": "fallback", "detail": {"reason": str(e)}})
+            break
+        result = revised
+        evaluation = evaluate_result(result)
+        revisions += 1
+        steps.append({
+            "step": "revise",
+            "status": "ok",
+            "detail": {"revision": revisions, "evaluation": evaluation},
+        })
+
+    save_history("agent", platforms, result)
+    return {
+        "plan": plan,
+        "steps": steps,
+        "result": result,
+        "evaluation": evaluation,
+        "revisions": revisions,
+    }
+
+
+@app.post("/api/agent/run")
+async def agent_run(req: AgentRequest):
+    """Agent 编排入口：规划 → 工具调用 → 生成 → 自评 → 自动修订。"""
+    return await run_agent(req)
 
 
 # ============================================================================
